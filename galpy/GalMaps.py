@@ -13,6 +13,7 @@ from astropy.coordinates import SkyCoord
 import math
 import aplpy
 import matplotlib.ticker
+from scipy.interpolate import RegularGridInterpolator
 
 class GalMapsHeal:
 
@@ -484,83 +485,429 @@ class GalMapsHeal:
         plt.close()
 
         return
-    
-    def CR_spectra_3d(self, nuclei_file, species, x=None, write=False):
-        
-        """Plot CR spectrum.
-        
+
+    def CR_spectra_2d(self, nuclei_file, species, r=None, z=None,
+            write=False, make_plot=False, fig_kwargs=None):
+
+        """
+        Get and optionally plot a CR spectrum from a 2D GALPROP model.
+
         Parameters
-        ---------
+        ----------
         nuclei_file : str
-            Output nuclie file from GALPROP.
+            Output nuclei file from GALPROP.
         species : str
-            Name of species to use. Must match names specified 
-            in nuclear file (see extension 4 in file).
-        x : float, optional
-            x distance in kpc. Default is None, in which case x will
-            be at the location of the Sun.
+            Name of species. Must match a name in the NUCLEI extension.
+        r : float, optional
+            Galactocentric radius in kpc. Default is None, which uses
+            RSUN from the file header, or 8.5 kpc if RSUN is absent.
+        z : float, optional
+            Height above the Galactic plane in kpc. Default is None,
+            which uses z = 0.
         write : boolean, optional
             Option to save spectrum to dat file. Default is False.
-        
+        make_plot : boolean, optional
+            Option to plot spectrum. Default is True.
+        fig_kwargs : dict, optional
+            Pass any kwargs to plt.gca().set().
+
         Returns
         -------
-        energy, array
-            Kinetic energy in MeV.
-        spec, array
-            CR spectrum of specified species 
-            in units of (MeV/nucleon)^2 * cm2/s/sr/(MeV/nucleon),
-            i.e. MeV/cm2/s/sr.
+        energy : array
+            Kinetic energy in MeV/nucleon for nuclei, or MeV for leptons.
+        spec : array
+            Energy-squared-weighted CR spectrum, as stored in the file.
+            Units are (MeV/nucleon) cm^-2 s^-1 sr^-1 for nuclei,
+            or MeV cm^-2 s^-1 sr^-1 for leptons.
+
+        Notes
+        -----
+        Uses the nearest stored r and z coordinates; no interpolation.
+        Coordinates outside the stored range raise a ValueError.
+        The selected coordinates are printed.
         """
-       
+
+        if fig_kwargs is None:
+            fig_kwargs = {}
+
         print()
         print("Species: " + species)
         print()
 
         # Read file:
-        hdu = fits.open(nuclei_file)
-       
-        # Energy array:
-        energy = hdu[3].data['Energy']
-        
-        # Get x index at Sun.
-        # Note: x points from Galactic center to Sun.
-        x_array = hdu[1].data
-        x_array = x_array["GAL-X"]
-        if x == None:
-            x = 8.5 # location of Sun
-        idx = np.abs(x_array - x).argmin().item()
-        distance = x_array[idx].item()
-        print()
-        print("x distance from GC: " + str(distance) + " kpc")
-        print()
+        with fits.open(nuclei_file) as hdu:
 
-        # Get nuclear info:
-        nuc = hdu[4].data
-        nuc_list = []
-        for each in nuc:
-            nuc_list.append(each[0])
-        nuc_list = np.array(nuc_list)
-        idn = np.where(nuc_list == species)[0][0].item()
-    
-        data = hdu[0].data
-        print()
-        print("Data shape (Nuclei, energy, z, x): " + str(data.shape))
-        print()
+            # Energy and spatial arrays:
+            energy = np.array(hdu["Energy"].data["Energy"], dtype=float)
+            r_array = np.array(hdu["GAL-R"].data["GAL-R"], dtype=float)
+            z_array = np.array(hdu["GAL-Z"].data["GAL-Z"], dtype=float)
 
-        spec = data[idn,:,0,idx]
+            # Default location of Sun:
+            if r is None:
+                r = hdu[0].header.get("RSUN", 8.5)
+            if z is None:
+                z = 0.0
+
+            # Check requested coordinates:
+            for name, value, grid in [
+                    ("r", r, r_array), ("z", z, z_array)]:
+                if (not np.isfinite(value)
+                        or value < grid.min() or value > grid.max()):
+                    raise ValueError(
+                        f"{name} = {value} kpc is outside the stored "
+                        f"range [{grid.min()}, {grid.max()}] kpc."
+                    )
+
+            # Get nearest spatial indices:
+            idr = np.abs(r_array - r).argmin().item()
+            idz = np.abs(z_array - z).argmin().item()
+
+            print("r distance from GC: " + str(r_array[idr]) + " kpc")
+            print("z distance from plane: " + str(z_array[idz]) + " kpc")
+            print()
+
+            # Get nuclear info:
+            nuc = hdu["NUCLEI"].data
+            nuc_list = np.char.strip(np.array(nuc["Name"], dtype=str))
+            matches = np.where(nuc_list == species)[0]
+
+            if len(matches) == 0:
+                raise ValueError(
+                    f"Species '{species}' not found. Available species: "
+                    + ", ".join(np.unique(nuc_list))
+                )
+
+            # Use first matching entry, as in CR_spectra_3d:
+            idn = matches[0].item()
+            mass_number = int(nuc["A"][idn])
+
+            data = hdu[0].data
+            print("Data shape (Nuclei, energy, z, r): " + str(data.shape))
+            print()
+
+            # Extract spectrum; already weighted by energy squared:
+            spec = np.array(data[idn, :, idz, idr], dtype=float)
 
         if write == True:
-            # Write spec to dat file:
-                    
-            # Need to reformat energy data to be commpatible with pandas:
-            energy = np.array(energy).astype("float")
-            
-            d = {"KE[MeV]":energy,"flux[MeV/cm^2/s/sr]":spec}
+
+            # Keep the same output format as CR_spectra_3d:
+            d = {"KE[MeV]": energy, "flux[MeV/cm^2/s/sr]": spec}
             df = pd.DataFrame(data=d)
-            df.to_csv(f"{species}_spectrum.dat",float_format='%10.5e',index=False,\
-                    sep="\t",columns=["KE[MeV]", "flux[MeV/cm^2/s/sr]"])
-        
+            df.to_csv(
+                f"{species}_spectrum.dat",
+                float_format='%10.5e', index=False, sep="\t",
+                columns=["KE[MeV]", "flux[MeV/cm^2/s/sr]"]
+            )
+
+        if make_plot == True:
+
+            # Setup figure:
+            fig = plt.figure(figsize=(9,6))
+            ax = plt.gca()
+
+            # Plot:
+            plt.loglog(energy, spec)
+
+            energy_unit = "MeV" if mass_number == 0 else "MeV/nucleon"
+            plt.xlabel(f"Kinetic energy [{energy_unit}]", fontsize=14)
+            plt.ylabel(
+                rf"$E^2\,dN/dE$ [{energy_unit} "
+                r"$\mathrm{cm^{-2}\,s^{-1}\,sr^{-1}}$]",
+                fontsize=14
+            )
+            plt.title(
+                f"{species}: r = {r_array[idr]:g} kpc, "
+                f"z = {z_array[idz]:g} kpc",
+                fontsize=14
+            )
+            plt.xticks(fontsize=14)
+            plt.yticks(fontsize=14)
+            ax.tick_params(axis='both', which='major', length=9)
+            ax.tick_params(axis='both', which='minor', length=5)
+            ax.set(**fig_kwargs)
+            plt.grid(ls=":", color="grey", alpha=0.3, lw=1)
+            plt.show()
+            plt.close(fig)
+
         return energy, spec
+
+    def CR_spectra_3d(
+        self, nuclei_file, species, x=None, write=False, *,
+        y=0.0, z=0.0
+    ):
+        """
+        Return kinetic energy and E^2 J at (x, y, z) kpc.
+
+        If x is None, use the solar x coordinate recorded in the FITS header.
+        y and z default to zero. Nonzero y or z requires nuclei_full_...
+        """
+        with fits.open(nuclei_file, memmap=True) as hdu:
+            data = hdu[0].data
+
+            x_grid = np.asarray(hdu["GAL-X"].data["GAL-X"], dtype=float)
+            z_grid = np.asarray(hdu["GAL-Z"].data["GAL-Z"], dtype=float)
+            energy = np.asarray(hdu["Energy"].data["Energy"], dtype=float)
+
+            names = np.char.strip(
+                np.asarray(hdu["NUCLEI"].data["Name"]).astype(str)
+            )
+            matches = np.flatnonzero(names == species)
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Species {species!r} not found. "
+                    f"Available species: {names.tolist()}"
+                )
+            ispecies = int(matches[0])
+
+            x_target = (
+                float(hdu[0].header.get("RSUN", 8.5))
+                if x is None else float(x)
+            )
+            ix = int(np.abs(x_grid - x_target).argmin())
+
+            if data.ndim == 5:
+                # Full output: (species, energy, z, y, x)
+                y_grid = np.asarray(hdu["GAL-Y"].data["GAL-Y"], dtype=float)
+                iy = int(np.abs(y_grid - y).argmin())
+                iz = int(np.abs(z_grid - z).argmin())
+
+                spec = np.array(
+                    data[ispecies, :, iz, iy, ix], dtype=float
+                )
+                y_used = y_grid[iy]
+
+            elif data.ndim == 4:
+                # Reduced output stores only the plane near y=z=0.
+                if not np.isclose(y, 0.0) or not np.isclose(z, 0.0):
+                    raise ValueError(
+                        "Nonzero y or z requires the nuclei_full_... file."
+                    )
+
+                iz = int(np.abs(z_grid).argmin())
+                spec = np.array(
+                    data[ispecies, :, iz, ix], dtype=float
+                )
+                y_used = 0.0
+
+            else:
+                raise ValueError(
+                    f"Expected 4D reduced or 5D full nuclei data; "
+                    f"found shape {data.shape}"
+                )
+
+            print(
+                f"{species}: x={x_grid[ix]:.4f}, "
+                f"y={y_used:.4f}, z={z_grid[iz]:.4f} kpc"
+            )
+
+        if write:
+            np.savetxt(
+                f"{species}_spectrum.dat",
+                np.column_stack((energy, spec)),
+                header="KE_MeV  E2_times_differential_intensity",
+            )
+
+        return energy, spec
+
+    def CR_azimuthal_profile_3d(
+        self,
+        nuclei_file,
+        species,
+        z=0.0,
+        n_radii=100,
+        n_azimuth=180,
+        write=False,
+        emin=None,
+        emax=None,
+        ):
+        """Return the azimuthal mean of energy-integrated CR intensity.
+
+        Parameters
+        ----------
+        nuclei_file : str
+            GALPROP nuclei_full_... FITS file.
+        species : str
+            Species name in the NUCLEI extension.
+        z : float
+            Height in kpc. Uses the nearest grid plane.
+        n_radii, n_azimuth : int
+            Number of radial points and azimuthal samples.
+        write : bool
+            Save the resulting profile to a text file.
+        emin, emax : float or None
+            Integration limits in MeV (MeV/nucleon for nuclei).
+            None uses the corresponding end of the FITS energy grid.
+
+        Returns
+        -------
+        radii, profile : ndarray, ndarray
+            Radius in kpc and integrated intensity in
+            cm^-2 s^-1 sr^-1.
+        """
+        if n_radii < 2 or n_azimuth < 4:
+            raise ValueError("Use at least 2 radii and 4 azimuth samples.")
+
+        with fits.open(nuclei_file, memmap=True) as hdu:
+            data = hdu[0].data
+            if data.ndim != 5:
+                raise ValueError(
+                    "Azimuthal averages require a nuclei_full_... file."
+                )
+
+            x_grid = np.asarray(
+                hdu["GAL-X"].data["GAL-X"], dtype=float
+            ).copy()
+            y_grid = np.asarray(
+                hdu["GAL-Y"].data["GAL-Y"], dtype=float
+            ).copy()
+            z_grid = np.asarray(
+                hdu["GAL-Z"].data["GAL-Z"], dtype=float
+            ).copy()
+            energy = np.asarray(
+                hdu["Energy"].data["Energy"], dtype=float
+            ).copy()
+
+            if len(energy) < 2 or np.any(np.diff(energy) <= 0):
+                raise ValueError(
+                    "The GALPROP energy grid must increase strictly."
+                )
+
+            lo = energy[0] if emin is None else float(emin)
+            hi = energy[-1] if emax is None else float(emax)
+
+            if not (
+                np.isfinite(lo)
+                and np.isfinite(hi)
+                and energy[0] <= lo < hi <= energy[-1]
+            ):
+                raise ValueError(
+                    f"Require {energy[0]:g} <= emin < emax <= "
+                    f"{energy[-1]:g} MeV "
+                    "(MeV/nucleon for nuclei)."
+                )
+
+            names = np.char.strip(
+                np.asarray(hdu["NUCLEI"].data["Name"]).astype(str)
+            )
+            matches = np.flatnonzero(names == species)
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Species {species!r} not found: {names.tolist()}"
+                )
+
+            iz = int(np.abs(z_grid - z).argmin())
+
+            # FITS image axes: (species, energy, z, y, x).
+            # GALPROP stores E^2 J(E), so divide by E^2 before integrating.
+            e2j = data[int(matches[0]), :, iz, :, :]
+
+            def intensity_at(e):
+                """Interpolate J(E) at an integration boundary."""
+                upper = int(np.searchsorted(energy, e, side="left"))
+                if upper == len(energy):
+                    upper -= 1
+
+                if energy[upper] == e:
+                    return (
+                        np.asarray(e2j[upper], dtype=float)
+                        / energy[upper] ** 2
+                    )
+
+                lower = upper - 1
+                fraction = (
+                    (e - energy[lower])
+                    / (energy[upper] - energy[lower])
+                )
+                j_lower = (
+                    np.asarray(e2j[lower], dtype=float)
+                    / energy[lower] ** 2
+                )
+                j_upper = (
+                    np.asarray(e2j[upper], dtype=float)
+                    / energy[upper] ** 2
+                )
+                return j_lower + fraction * (j_upper - j_lower)
+
+            previous_energy = lo
+            previous_j = intensity_at(lo)
+            intensity_plane = np.zeros_like(previous_j)
+
+            # Trapezoidal integration, including interpolated endpoints.
+            for index in np.flatnonzero(
+                (energy > lo) & (energy < hi)
+            ):
+                current_energy = energy[index]
+                current_j = (
+                    np.asarray(e2j[index], dtype=float)
+                    / current_energy ** 2
+                )
+                intensity_plane += (
+                    (current_energy - previous_energy)
+                    * (previous_j + current_j)
+                    / 2
+                )
+                previous_energy = current_energy
+                previous_j = current_j
+
+            final_j = intensity_at(hi)
+            intensity_plane += (
+                (hi - previous_energy)
+                * (previous_j + final_j)
+                / 2
+            )
+
+        interpolator = RegularGridInterpolator(
+            (y_grid, x_grid),
+            intensity_plane,
+            bounds_error=True,
+        )
+
+        # Keep every sampled circle inside the rectangular spatial grid.
+        r_max = min(
+            x_grid[-1],
+            -x_grid[0],
+            y_grid[-1],
+            -y_grid[0],
+        )
+        radii = np.linspace(0.0, r_max, n_radii)
+        theta = np.linspace(
+            0.0, 2 * np.pi, n_azimuth, endpoint=False
+        )
+
+        x = radii[:, None] * np.cos(theta)[None, :]
+        y = radii[:, None] * np.sin(theta)[None, :]
+
+        points = np.column_stack(
+            (
+                np.clip(y.ravel(), y_grid[0], y_grid[-1]),
+                np.clip(x.ravel(), x_grid[0], x_grid[-1]),
+            )
+        )
+        profile = (
+            interpolator(points)
+            .reshape(n_radii, n_azimuth)
+            .mean(axis=1)
+        )
+
+        print(
+            f"{species}: z={z_grid[iz]:.4f} kpc; "
+            f"integrated over {lo:g}–{hi:g} MeV "
+            "(per nucleon for nuclei)"
+        )
+
+        if write:
+            np.savetxt(
+                f"{species}_azimuthal_profile_"
+                f"{lo:g}-{hi:g}MeV.dat",
+                np.column_stack((radii, profile)),
+                header=(
+                    f"emin={lo:g} emax={hi:g} MeV "
+                    "(per nucleon for nuclei)\n"
+                    "radius_kpc  integral_J_dE_cm-2_s-1_sr-1"
+                ),
+            )
+
+        return radii, profile
 
     def gal2mega(self, file_type, output_file, use_2d=False):
 
@@ -857,7 +1204,7 @@ class GalMapsFITS(GalMapsHeal):
 
         return
 
-    def get_emissivity(self, emiss_file, save_prefix, r=8, z=None,
+    def get_emissivity(self, emiss_file, save_prefix, r=8.5, z=None,
             make_plot=True, fig_kwargs={}, write=True):
 
         """
@@ -870,10 +1217,8 @@ class GalMapsFITS(GalMapsHeal):
             (1, E, z, r), with z = scale height and r = radial distance.  
         save_prefix : str 
             Prefix for saved outputs.
-        r : int, optional
-            Radial bin index. Corresponds to radial binning in 
-            galdef file. Default is 8, which is nominally the local 
-            bin (i.e. between 8 - 9 kpc).
+        r : float, optional
+            Radial distance. Default is 8.5.
         z : int, optional
             Scale height bin index. Corresponds to z binning in 
             galadef file. Default is None, for which the midpoint is
@@ -890,16 +1235,26 @@ class GalMapsFITS(GalMapsHeal):
         emiss_array = emiss_hdu[0].data
 
         print()
-        print("data shape (1, E, z, r): " + str(emiss_array.shape))
+        print("data shape (E, z, r): " + str(emiss_array.shape))
         print()
+
+        # Extract the radius column from your FITS_rec array.
+        r_values = emiss_hdu["GAL-R"].data
+        r_values = r_values["GAL-R"]
+
+        # Find the index of the closest value.
+        r_index = int(np.argmin(np.abs(r_values - r)))
+    
+        if r_values[r_index] != r:
+            print(f"Warning: r={r} not found; using closest value r={r_values[r_index]}.")
 
         if z != None:
             # Get emissivity at specified height:
-            self.emissivity = np.array(emiss_array[0,:,z,r].tolist())
+            self.emissivity = np.array(emiss_array[:,z,r_index].tolist())
         else:
             # Get emissivity in Galactic plane:
-            z = math.floor(emiss_array.shape[2]/2.0)
-            self.emissivity = np.array(emiss_array[0,:,z,r].tolist())
+            z = math.floor(emiss_array.shape[1]/2.0)
+            self.emissivity = np.array(emiss_array[:,z,r_index].tolist())
         
         # Get energy array:
         energy_file = emiss_file.replace("emiss","mapcube")

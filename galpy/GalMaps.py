@@ -358,26 +358,33 @@ class GalMapsHeal:
         return
 
     def get_emissivity_3d(self, emiss_file, save_prefix, x=None, y=None, z=None,
-            make_plot=True, fig_kwargs={}, write=True):
+            make_plot=True, fig_kwargs={}, write=True, average_radius=None,
+            average_height=None):
 
         """
         Get emissivity in units of MeV/s/sr per H atom.
-        
+
+        By default this is the emissivity of the single grid cell nearest to
+        (x, y, z). With average_radius, it is the mean over all cells within
+        that distance of (x, y) in the plane and within average_height of z,
+        e.g. the local ISM for comparison with measured local emissivities.
+
         Parameters
         ----------
         emiss_file : str
             GALPROP emissivity file. The array in this file has shape
-            (1, E, z, r), with z = scale height and r = radial distance.  
-        save_prefix : str 
+            (E, z, y, x).
+        save_prefix : str
             Prefix for saved outputs.
         x : float, optional
-            x distance in kpc. Default is None, in which case x will 
-            be at the location of the Sun.
+            x distance in kpc. Default is None, in which case x will
+            be at the location of the Sun: RSUN from the file header,
+            or 8.5 kpc if RSUN is absent.
         y : float, optional
-            y distance in kpc. Default is None, in which case y will 
-            be 0 corresponding to the direction of the Sun. 
+            y distance in kpc. Default is None, in which case y will
+            be 0 corresponding to the direction of the Sun.
         z : float, optional
-            z distance in kpc. Default is None, for which the midpoint 
+            z distance in kpc. Default is None, for which the midpoint
             is used, corresponding to the Galactic plane.
         make_plot : bool, optional
             Option to plot emissivity.
@@ -385,67 +392,108 @@ class GalMapsHeal:
             Pass any kwargs to plt.gca().set()
         write : bool, optional
             Option to write emissivity to dat file. Defaul is True.
+        average_radius : float, optional
+            Radius in kpc, in the Galactic plane, of the region to average
+            over around (x, y), e.g. 1.0 for the local ISM. Default is None:
+            no averaging, only the nearest cell. If no cell centre is within
+            the radius, the nearest cell is used.
+        average_height : float, optional
+            Half-thickness in kpc of the region in z, around z. Default is
+            None: only the z plane nearest to z. Used only with
+            average_radius.
         """
-       
+
         emiss_hdu = fits.open(emiss_file)
         emiss_array = emiss_hdu[0].data
 
         print()
         print("data shape (E, z, y, x): " + str(emiss_array.shape))
         print()
- 
-        # Get emissivity in Galactic plane:
-        # Note: z points toward the North Galactic pole.
-        z_array = emiss_hdu[3].data
-        z_array = z_array["GAL-Z"]
-        if z == None:
-            z = 0
-        idz = np.abs(z_array - z).argmin().item()
-        distance = z_array[idz].item()
-        print()
-        print("z distance from GC: " + str(distance) + " kpc")
-        print()
-            
-        # Get index at Sun.
-        # Note: x points from Galactic center to Sun.
-        x_array = emiss_hdu[1].data
-        x_array = x_array["GAL-X"]
-        if x == None:
-            x = 8.5 # location of Sun
-        idx = np.abs(x_array - x).argmin().item()
-        distance = x_array[idx].item()
-        print()
-        print("x distance from GC: " + str(distance) + " kpc")
-        print()
-        
-        # Get index at Sun.
-        # Note: y is perpendicular to x-axis and points in the 
-        # direction of Galactic rotation.
-        y_array = emiss_hdu[2].data
-        y_array = y_array["GAL-Y"]
-        if y == None:
+
+        # Grid coordinates (kpc).
+        # x points from the Galactic center to the Sun, y is perpendicular to
+        # x in the direction of Galactic rotation, z points toward the North
+        # Galactic pole.
+        x_array = np.asarray(emiss_hdu[1].data["GAL-X"], dtype=float)
+        y_array = np.asarray(emiss_hdu[2].data["GAL-Y"], dtype=float)
+        z_array = np.asarray(emiss_hdu[3].data["GAL-Z"], dtype=float)
+
+        if x is None:
+            x = float(emiss_hdu[0].header.get("RSUN", 8.5))  # location of Sun
+        if y is None:
             y = 0
+        if z is None:
+            z = 0
+
+        idx = np.abs(x_array - x).argmin().item()
         idy = np.abs(y_array - y).argmin().item()
-        distance = y_array[idy].item()
-        print()
-        print("y distance from GC: " + str(distance) + " kpc")
-        print()
-            
-        # Get emissivity array:
-        self.emissivity = np.array(emiss_array[:,idz,idy,idx].tolist())
- 
+        idz = np.abs(z_array - z).argmin().item()
+
+        if average_radius is None:
+            print()
+            print("x distance from GC: " + str(x_array[idx].item()) + " kpc")
+            print("y distance from GC: " + str(y_array[idy].item()) + " kpc")
+            print("z distance from GC: " + str(z_array[idz].item()) + " kpc")
+            print()
+
+            # Get emissivity array:
+            self.emissivity = np.array(emiss_array[:,idz,idy,idx].tolist())
+
+        else:
+            # Cells within average_radius of (x, y) in the plane, and within
+            # average_height of z (only the nearest z plane if None). tol
+            # keeps cells exactly on the boundary despite rounding in the
+            # stored grid coordinates.
+            tol = 1e-6  # kpc
+            in_x = np.flatnonzero(np.abs(x_array - x) <= average_radius + tol)
+            in_y = np.flatnonzero(np.abs(y_array - y) <= average_radius + tol)
+            if average_height is None:
+                in_z = np.array([idz])
+            else:
+                in_z = np.flatnonzero(np.abs(z_array - z) <= average_height + tol)
+                if in_z.size == 0:
+                    in_z = np.array([idz])
+
+            xx, yy = np.meshgrid(x_array[in_x], y_array[in_y])  # (y, x)
+            in_circle = np.hypot(xx - x, yy - y) <= average_radius + tol
+            if not in_circle.any():
+                in_x, in_y = np.array([idx]), np.array([idy])
+                in_circle = np.ones((1, 1), dtype=bool)
+
+            # (E, z, y, x) block around the region, then the cells inside it.
+            block = np.asarray(
+                emiss_array[:, in_z[0]:in_z[-1] + 1,
+                            in_y[0]:in_y[-1] + 1,
+                            in_x[0]:in_x[-1] + 1], dtype=float)
+            block = block[:, in_z - in_z[0]][:, :, in_y - in_y[0]][:, :, :, in_x - in_x[0]]
+            cells = block[:, :, in_circle]  # (E, z, n_cells_in_plane)
+            cells = cells.reshape(cells.shape[0], -1)
+
+            n_cells = cells.shape[1]
+            print()
+            print(f"Averaging over {n_cells} cells within {average_radius} kpc "
+                  f"of (x, y) = ({x}, {y}) kpc in the plane and z = "
+                  f"{z_array[in_z].min():.3f} to {z_array[in_z].max():.3f} kpc")
+            print()
+
+            # Get emissivity array (mean per H atom over the cells):
+            self.emissivity = cells.mean(axis=1)
+            self.emissivity_cell_spread = cells.std(axis=1)
+
         # Get energy array:
         self.energy = emiss_hdu[4].data["Energy"]
+
+        emiss_hdu.close()
 
         # Plot:
         if make_plot == True:
             self.plot_emissivity(self.emissivity, self.energy, save_prefix, fig_kwargs=fig_kwargs)
-        
+
         # Save to dat file:
         if write == True:
             self.write_spectrum(f"{save_prefix}_emiss.dat", data_type="emiss")
-        
-        return 
+
+        return
 
     def plot_emissivity(self, emiss_array, emiss_energy, save_prefix, fig_kwargs={}):
 

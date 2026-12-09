@@ -1266,23 +1266,33 @@ class GalMapsFITS(GalMapsHeal):
 
         return
 
-    def get_emissivity(self, emiss_file, save_prefix, r=8.5, z=None,
-            make_plot=True, fig_kwargs={}, write=True):
+    def get_emissivity(self, emiss_file, save_prefix, r=None, z=None,
+            make_plot=True, fig_kwargs={}, write=True, average_radius=None,
+            average_height=None):
 
         """
         Get emissivity in units of MeV/s/sr per H atom.
-        
+
+        By default this is the emissivity at the single (r, z) grid point
+        nearest to the Sun. With average_radius, it is the mean over a disk of
+        that radius around the Sun in the Galactic plane (and over
+        +/- average_height in z), e.g. the local ISM for comparison with
+        measured local emissivities. The model is axisymmetric, so each
+        radial bin is weighted by the area of the disk it covers; this is the
+        same as averaging a 3D grid over the disk (get_emissivity_3d).
+
         Parameters
         ----------
         emiss_file : str
             GALPROP emissivity file. The array in this file has shape
-            (1, E, z, r), with z = scale height and r = radial distance.  
-        save_prefix : str 
+            (1, E, z, r), with z = scale height and r = radial distance.
+        save_prefix : str
             Prefix for saved outputs.
         r : float, optional
-            Radial distance. Default is 8.5.
+            Radial distance in kpc. Default is None: RSUN from the file
+            header, or 8.5 kpc if RSUN is absent.
         z : int, optional
-            Scale height bin index. Corresponds to z binning in 
+            Scale height bin index. Corresponds to z binning in
             galadef file. Default is None, for which the midpoint is
             used, corresponding to the Galactic plane.
         make_plot : bool, optional
@@ -1291,8 +1301,16 @@ class GalMapsFITS(GalMapsHeal):
             Pass any kwargs to plt.gca().set()
         write : bool, optional
             Option to write emissivity to dat file. Defaul is True.
+        average_radius : float, optional
+            Radius in kpc of the disk around the Sun (in the plane) to
+            average over, e.g. 1.0 for the local ISM. Default is None: no
+            averaging, only the nearest grid point.
+        average_height : float, optional
+            Half-thickness in kpc of the region in z, around the z plane
+            used. Default is None: only that z plane. Needs a GAL-Z extension
+            in the file. Used only with average_radius.
         """
-       
+
         emiss_hdu = fits.open(emiss_file)
         emiss_array = emiss_hdu[0].data
 
@@ -1300,24 +1318,68 @@ class GalMapsFITS(GalMapsHeal):
         print("data shape (E, z, r): " + str(emiss_array.shape))
         print()
 
+        if r is None:
+            r = float(emiss_hdu[0].header.get("RSUN", 8.5))  # location of Sun
+
         # Extract the radius column from your FITS_rec array.
         r_values = emiss_hdu["GAL-R"].data
-        r_values = r_values["GAL-R"]
+        r_values = np.asarray(r_values["GAL-R"], dtype=float)
 
         # Find the index of the closest value.
         r_index = int(np.argmin(np.abs(r_values - r)))
-    
-        if r_values[r_index] != r:
-            print(f"Warning: r={r} not found; using closest value r={r_values[r_index]}.")
 
-        if z != None:
-            # Get emissivity at specified height:
-            self.emissivity = np.array(emiss_array[:,z,r_index].tolist())
-        else:
-            # Get emissivity in Galactic plane:
+        if z is None:
+            # Galactic plane:
             z = math.floor(emiss_array.shape[1]/2.0)
+
+        if average_radius is None:
+            if r_values[r_index] != r:
+                print(f"Warning: r={r} not found; using closest value r={r_values[r_index]}.")
+
+            # Get emissivity at the grid point:
             self.emissivity = np.array(emiss_array[:,z,r_index].tolist())
-        
+
+        else:
+            # z planes: the chosen one, or all within average_height of it.
+            tol = 1e-6  # kpc; keeps grid points exactly on the boundary
+            if average_height is None:
+                z_indices = np.array([z])
+            else:
+                try:
+                    z_values = np.asarray(emiss_hdu["GAL-Z"].data["GAL-Z"], dtype=float)
+                except KeyError:
+                    raise ValueError(f"average_height needs a GAL-Z extension in {emiss_file}")
+                z_indices = np.flatnonzero(np.abs(z_values - z_values[z]) <= average_height + tol)
+
+            # Weight of each radial bin: the area of the disk (radius
+            # average_radius, centred at the Sun) that falls in that bin.
+            # Sampled on a fine grid of radii; each sample is given to the
+            # nearest radial grid point.
+            r_fine = np.linspace(max(r - average_radius, 0.0), r + average_radius, 4001)
+            r_fine = r_fine[r_fine > 0]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                cos_half_angle = (r_fine**2 + r**2 - average_radius**2) / (2 * r_fine * r)
+            arc = 2 * np.arccos(np.clip(cos_half_angle, -1.0, 1.0))  # angle inside the disk
+            nearest = np.abs(r_fine[:, None] - r_values[None, :]).argmin(axis=1)
+            weights = np.bincount(nearest, weights=r_fine * arc, minlength=len(r_values))
+            if weights.sum() == 0:
+                weights[r_index] = 1.0
+            weights = weights / weights.sum()
+
+            # Mean over the z planes, then the area-weighted mean over radius.
+            cells = np.asarray(emiss_array[:, z_indices, :], dtype=float).mean(axis=1)  # (E, r)
+            self.emissivity = cells @ weights
+            self.emissivity_cell_spread = np.sqrt(((cells - self.emissivity[:, None])**2) @ weights)
+
+            used = np.flatnonzero(weights > 0)
+            print()
+            print(f"Averaging over a disk of {average_radius} kpc around r = {r} kpc: "
+                  f"{used.size} radial bins (r = {r_values[used].min():.3f} to "
+                  f"{r_values[used].max():.3f} kpc), {z_indices.size} z plane(s)")
+            print()
+
+        emiss_hdu.close()
+
         # Get energy array:
         energy_file = emiss_file.replace("emiss","mapcube")
         self.read_fits_file(energy_file)
@@ -1325,12 +1387,12 @@ class GalMapsFITS(GalMapsHeal):
         # Plot:
         if make_plot == True:
             self.plot_emissivity(self.emissivity, self.energy, save_prefix, fig_kwargs=fig_kwargs)
-        
+
         # Save to dat file:
         if write == True:
             self.write_spectrum(f"{save_prefix}_emiss.dat", data_type="emiss")
-        
-        return 
+
+        return
 
     def plot_galprop_skymap(self, fits_file, prefix_name, 
             energy_index=0, vmin=None, vmax=None, plot_type="gamma"):
